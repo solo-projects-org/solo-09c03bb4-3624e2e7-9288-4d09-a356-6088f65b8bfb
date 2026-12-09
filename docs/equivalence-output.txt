@@ -1,0 +1,15 @@
+Cancellation shard lengths: [1, 5] total: 6
+  merged pid-0 gradient L2 after exact cross-shard cancellation: 0.000e+00
+  comparison: ComparisonReport(norm_abs_diff=1.3877787807814457e-17, max_param_abs_diff=0.0, loss_abs_diff=0.0, norm_match=True, params_match=True, match=True, tolerance=1e-09)
+[cancellation-K1] K=1 M=6 peak_rows=1 reads=6 norm_ref=0.092281325792 norm_shard=0.092281325792 |dNorm|=1.388e-17 |dP|max=0.000e+00 coef=1.000000 -> PASS
+[cancellation-K2] K=2 M=6 peak_rows=2 reads=6 norm_ref=0.092281325792 norm_shard=0.092281325792 |dNorm|=1.388e-17 |dP|max=0.000e+00 coef=0.541821 -> PASS
+[cancellation-K16] K=16 M=6 peak_rows=4 reads=6 norm_ref=0.092281325792 norm_shard=0.092281325792 |dNorm|=1.388e-17 |dP|max=0.000e+00 coef=1.000000 -> PASS
+[random-0] K=1 M=29 peak_rows=1 reads=29 norm_ref=0.118389608365 norm_shard=0.118389608365 |dNorm|=1.388e-17 |dP|max=0.000e+00 coef=1.000000 -> PASS
+[random-1] K=2 M=37 peak_rows=2 reads=37 norm_ref=0.097859419578 norm_shard=0.097859419578 |dNorm|=0.000e+00 |dP|max=0.000e+00 coef=1.000000 -> PASS
+[random-2] K=3 M=19 peak_rows=3 reads=19 norm_ref=0.184243369912 norm_shard=0.184243369912 |dNorm|=0.000e+00 |dP|max=2.776e-17 coef=0.162828 -> PASS
+[random-3] K=7 M=14 peak_rows=7 reads=14 norm_ref=0.141165533190 norm_shard=0.141165533190 |dNorm|=0.000e+00 |dP|max=0.000e+00 coef=1.000000 -> PASS
+[random-4] K=64 M=21 peak_rows=7 reads=21 norm_ref=0.139828613688 norm_shard=0.139828613688 |dNorm|=2.776e-17 |dP|max=0.000e+00 coef=1.000000 -> PASS
+
+All tensors are torch.float64 on CPU: OK
+
+All equivalence checks passed (tolerance 1e-09).

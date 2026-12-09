@@ -1,0 +1,42 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ctr-sharded-training:1.0.0
+    container_name: ctr-sharded-training-api
+    ports:
+      - "8000:8000"
+    environment:
+      CTR_HOST: "0.0.0.0"
+      CTR_PORT: "8000"
+      CTR_SEED: "20261208"
+      CTR_N_PRODUCTS: "6"
+      CTR_DIM: "4"
+      CTR_SCALE: "0.5"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: "5s"
+      timeout: "4s"
+      start_period: "25s"
+      retries: 20
+    restart: unless-stopped
+
+  # One-shot API demonstration. Run with:
+  #   docker compose up -d --build
+  #   docker compose --profile demo run --rm demo
+  # or simply on the host:  python3 demo/demo_api.py
+  demo:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ctr-sharded-training:1.0.0
+    container_name: ctr-sharded-training-demo
+    command: ["python", "demo/demo_api.py"]
+    environment:
+      BASE_URL: "http://api:8000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: "no"

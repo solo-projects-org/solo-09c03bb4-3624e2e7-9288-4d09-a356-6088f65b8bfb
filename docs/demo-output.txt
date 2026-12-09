@@ -1,0 +1,81 @@
+==============================================================================
+CTR sharded-gradient API demo
+base_url = http://127.0.0.1:8000
+scenario : unequal shards [1, 5], same product 0 with opposite gradients
+==============================================================================
+
+[1] GET /health -> 200 {'status': 'ok', 'service': 'ctr-sharded-training', 'version': '1.0.0', 'dtype': 'float64', 'device': 'cpu', 'step': 0}
+  [PASS] health ok — dtype=float64 device=cpu step=0
+[2] POST /state/reset -> 200 {'ok': True, 'step': 0, 'seed': 20261208, 'n_products': 6, 'dim': 4}
+  [PASS] reset to documented preset
+    preset P[0] = [   0.5574,    0.2606,    0.4173,   -0.1972]  ||P[0]||2 = 0.769181
+
+[3] Cancellation payload: shard lengths = [1, 5]
+    q_cancel    = [   0.2606,   -0.5574,         0,         0]  (P[0].q = 0.000e+00, logit ~ 0)
+    shard-1 pid0 raw contribution (+0.5 q) = [   0.1303,   -0.2787,         0,         0]
+    shard-2 pid0 raw contribution (-0.5 q) = [  -0.1303,    0.2787,        -0,        -0]
+    their sum (before the global 1/M mean) = [        0,         0,         0,         0]
+  [PASS] cross-shard contributions are exactly opposite — sum vector is exactly zero in float64
+
+[4] POST /train/compare  (whole-batch autograd vs sharded K=1 staging)
+  [PASS] compare HTTP 200 — status=200
+    tolerance              = 1e-09
+    pre-clip norm reference= 0.092281325792473
+    pre-clip norm sharded  = 0.092281325792473
+    |Δnorm|               = 1.388e-17
+    max |ΔP_new| element   = 0.000e+00
+    |Δloss|                = 0.000e+00
+    clip coef (threshold=0.05) = 0.541821 (clip_applied=True)
+    peak staged rows       = 1 (cap K=1)
+    sample reads           = 6 (samples=6)
+    shard sample counts    = [1, 5]
+  [PASS] pre-clip norm within 1e-9 — |Δnorm|=1.388e-17
+  [PASS] new parameters within 1e-9 elementwise — max|ΔP|=0.000e+00
+  [PASS] overall two-path match
+  [PASS] K=1 staging never exceeds cap
+  [PASS] read counter equals total samples
+  [PASS] API shard breakdown shows pid-0 cancellation — ||merged G_0||=0.000e+00
+
+[5] POST /train/step  (commit the sharded K=1 step)
+  [PASS] step committed — step 0 -> 1
+    grad_norm_before_clip = 0.092281325792473
+    clip_coef             = 0.541821
+    peak_staged_rows      = 1
+    sample_reads          = 6
+    loss (mean BCE, pre)  = 0.697033246367549
+  [PASS] step metrics match compare path
+
+[6] Pre-failure /predict (pid=1 filler): step=1 p=[0.47931472925189766]
+  [PASS] predict before failure at step 1
+    bad-pid step -> HTTP 200, ok=False, rolled_back=True, error=product_id 99 at sample position 1 is out of range [0, 6)
+  [PASS] unknown product triggers rolled-back step
+    /predict after rollback: step=1 p=[0.47931472925189766]
+  [PASS] step number unchanged after rollback
+  [PASS] click probability is still the pre-update result
+
+[7] NaN-query step -> HTTP 200, ok=False, rolled_back=True, error=non-finite value encountered in query at sample position 0
+  [PASS] non-finite input triggers rollback
+  [PASS] state step still 1 after both failed steps — step=1
+
+[8] Continuation step after rollbacks (K=2, lr=0.05, clip=0.2)
+  [PASS] continuation step committed — step 1 -> 2
+    grad_norm_before_clip = 0.111290718327608
+    clip_coef             = 1.000000 (applied=False)
+    peak_staged_rows       = 2 (cap 2)
+    sample_reads          = 5
+  [PASS] continuation peak rows == min(distinct, cap) == 2
+  [PASS] continuation read count == 5
+    /predict probe now: step=2 p=[0.4798224218654433]
+  [PASS] training resumed: step advanced to 2
+  [PASS] training resumed: click probability moved after the valid step
+
+==============================================================================
+Demo checks: 23/23 passed
+DEMO RESULT: ALL CHECKS PASSED
+Key evidence:
+  * unequal shards [1,5] cancel exactly for product 0 across shards;
+  * two-path |delta norm|=1.39e-17, max|delta P|=0.00e+00 (requirement <= 1e-9);
+  * K=1 staging completes the full step and reports peak rows = 1;
+  * failed steps roll back; query step/probabilities stay pre-update;
+  * a later valid step commits and training continues.
+==============================================================================
