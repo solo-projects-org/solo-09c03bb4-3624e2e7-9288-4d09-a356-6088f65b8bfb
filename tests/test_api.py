@@ -9,11 +9,19 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.engine import DTYPE
 from app.state import state
+import torch
 
 
 SEED = 20261208
 N, D = 6, 4
+
+
+def force_zero_products(n_products: int = 2, dim: int = 1) -> None:
+    """Put the exact zero-vector scenario in place (reset forbids scale=0)."""
+    state.reset(seed=SEED, n_products=n_products, dim=dim)
+    state.products = torch.zeros((n_products, dim), dtype=DTYPE)
 
 
 def cancel_payload(k=1, clip=1.0, lr=0.1):
@@ -261,3 +269,132 @@ def test_query_alias_route_works(client):
     r2 = client.post("/query", json={"items": samples})
     assert r1.status_code == r2.status_code == 200
     assert r1.json()["probabilities"] == r2.json()["probabilities"]
+
+
+# ---------------------------------------------------------------------------
+# Regression: 2e16 samples, one-row staging cap, zero initial vectors.
+# ---------------------------------------------------------------------------
+
+def huge_payload(cap=1):
+    return {
+        "initial_products": [[0.0], [0.0]],
+        "shards": [
+            [
+                {"product_id": 0, "query": [2e16], "label": 0},
+                {"product_id": 1, "query": [0.0], "label": 0},
+            ],
+            [
+                {"product_id": 0, "query": [2e16], "label": 1},
+                {"product_id": 0, "query": [2.0], "label": 0},
+                {"product_id": 0, "query": [2.0], "label": 0},
+            ],
+        ],
+        "lr": 1.0,
+        "clip_threshold": 0.25,
+        "max_staged_rows": cap,
+    }
+
+
+def test_compare_then_step_huge_samples_cap_one(client):
+    # Exact zero initial vectors (the reset schema forbids scale=0).
+    force_zero_products()
+    payload = huge_payload(cap=1)
+
+    # The search team checks /train/compare before sending /train/step.
+    r = client.post("/train/compare", json=payload)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True and body["comparison"]["match"] is True
+    assert body["comparison"]["norm_abs_diff"] <= 1e-9
+    assert body["comparison"]["max_param_abs_diff"] <= 1e-9
+    for path in ("reference_whole_batch", "sharded_bounded_staging"):
+        assert math.isclose(body[path]["grad_norm_before_clip"], 0.4, abs_tol=1e-9)
+        assert math.isclose(body[path]["products_after"][0][0], -0.25, abs_tol=1e-9)
+    sh = body["sharded_bounded_staging"]
+    assert sh["peak_staged_rows"] == 1 and sh["sample_reads"] == 5
+    # Compare is read-only.
+    assert client.get("/state").json()["step"] == 0
+
+    probe = {"samples": [{"product_id": 0, "query": [1.0], "label": 0}]}
+    pre = client.post("/predict", json=probe).json()
+    assert pre["step"] == 0 and pre["logits"] == [0.0]
+
+    r = client.post("/train/step", json=payload)
+    assert r.status_code == 200, r.text
+    step_body = r.json()
+    assert step_body["ok"] is True and step_body["committed"] is True
+    assert step_body["peak_staged_rows"] == 1
+    assert math.isclose(step_body["grad_norm_before_clip"], 0.4, abs_tol=1e-9)
+    assert math.isclose(step_body["products_after"][0][0], -0.25, abs_tol=1e-9)
+    assert step_body["products_after"][1] == [0.0]
+
+    state_body = client.get("/state").json()
+    assert state_body["step"] == 1
+    assert math.isclose(state_body["products"][0][0], -0.25, abs_tol=1e-15)
+    post = client.post("/predict", json=probe).json()
+    assert post["step"] == 1 and post["logits"] == [-0.25]
+    assert post["probabilities"] != pre["probabilities"]
+
+
+def test_huge_samples_equivalent_under_cap_two_and_reordering(client):
+    force_zero_products()
+    base = huge_payload(cap=2)
+    r = client.post("/train/compare", json=base)
+    assert r.status_code == 200 and r.json()["comparison"]["match"] is True
+    assert math.isclose(
+        r.json()["sharded_bounded_staging"]["grad_norm_before_clip"], 0.4, abs_tol=1e-9
+    )
+    # Flattened into a single shard keeps the same numbers with a one-row stage.
+    flat = [s for shard in base["shards"] for s in shard]
+    reordered = dict(base, shards=[list(reversed(flat))], max_staged_rows=1)
+    r2 = client.post("/train/compare", json=reordered)
+    assert r2.status_code == 200, r2.text
+    body = r2.json()
+    assert body["comparison"]["match"] is True
+    assert math.isclose(
+        body["sharded_bounded_staging"]["grad_norm_before_clip"], 0.4, abs_tol=1e-9
+    )
+    assert math.isclose(
+        body["sharded_bounded_staging"]["products_after"][0][0], -0.25, abs_tol=1e-9
+    )
+
+
+def test_overflow_compare_errors_and_step_rolls_back_keeping_state(client):
+    force_zero_products()
+    overflow = {
+        "shards": [
+            [{"product_id": 0, "query": [1e39], "label": 0}],
+            [{"product_id": 0, "query": [1e39], "label": 1}],
+        ],
+        "lr": 1.0,
+        "clip_threshold": 0.25,
+        "max_staged_rows": 1,
+    }
+    # Compare must surface a computation error (HTTP 400), not a false match.
+    r_cmp = client.post("/train/compare", json=overflow)
+    assert r_cmp.status_code == 400
+    cmp_body = r_cmp.json()
+    assert cmp_body["ok"] is False
+    assert "field range" in cmp_body["error"]["message"]
+    assert client.get("/state").json()["step"] == 0
+
+    probe = {"samples": [{"product_id": 0, "query": [1.0], "label": 0}]}
+    pre = client.post("/predict", json=probe).json()
+    pre_state = client.get("/state").json()
+
+    r = client.post("/train/step", json=overflow)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is False
+    assert body["rolled_back"] is True and body["committed"] is False
+    assert body["step"] == 0 and body["step_after"] is None
+    assert "field range" in body["error"]["message"]
+
+    # Step number, vectors and predictions all keep their pre-step values.
+    post_state = client.get("/state").json()
+    assert post_state["step"] == pre_state["step"]
+    assert post_state["products"] == pre_state["products"]
+    post = client.post("/predict", json=probe).json()
+    assert post["step"] == 0
+    assert post["probabilities"] == pre["probabilities"]
+    assert post["logits"] == pre["logits"]

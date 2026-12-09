@@ -1,3 +1,6 @@
+# demo/demo_api.py against live uvicorn — generated 2026-12-09T00:50:53Z
+# command: python3 -I demo/demo_api.py --base-url http://127.0.0.1:8000
+
 ==============================================================================
 CTR sharded-gradient API demo
 base_url = http://127.0.0.1:8000
@@ -17,19 +20,19 @@ scenario : unequal shards [1, 5], same product 0 with opposite gradients
     their sum (before the global 1/M mean) = [        0,         0,         0,         0]
   [PASS] cross-shard contributions are exactly opposite — sum vector is exactly zero in float64
 
-[4] POST /train/compare  (whole-batch autograd vs sharded K=1 staging)
+[4] POST /train/compare  (whole-batch reference vs sharded K=1 staging)
   [PASS] compare HTTP 200 — status=200
     tolerance              = 1e-09
     pre-clip norm reference= 0.092281325792473
     pre-clip norm sharded  = 0.092281325792473
-    |Δnorm|               = 1.388e-17
+    |Δnorm|               = 0.000e+00
     max |ΔP_new| element   = 0.000e+00
     |Δloss|                = 0.000e+00
     clip coef (threshold=0.05) = 0.541821 (clip_applied=True)
     peak staged rows       = 1 (cap K=1)
     sample reads           = 6 (samples=6)
     shard sample counts    = [1, 5]
-  [PASS] pre-clip norm within 1e-9 — |Δnorm|=1.388e-17
+  [PASS] pre-clip norm within 1e-9 — |Δnorm|=0.000e+00
   [PASS] new parameters within 1e-9 elementwise — max|ΔP|=0.000e+00
   [PASS] overall two-path match
   [PASS] K=1 staging never exceeds cap
@@ -69,13 +72,32 @@ scenario : unequal shards [1, 5], same product 0 with opposite gradients
   [PASS] training resumed: step advanced to 2
   [PASS] training resumed: click probability moved after the valid step
 
+[9] 2e16 regression: zero 1-D vectors, one-row staging cap
+  [PASS] 2e16 compare HTTP 200 — status=200
+    pre-clip norm ref=0.4 sharded=0.4
+    product 0 new value ref=-0.25 sharded=-0.25
+  [PASS] both paths pre-clip norm == 0.4 (|err| <= 1e-9)
+  [PASS] both paths product 0 new value == -0.25 (|err| <= 1e-9)
+  [PASS] 2e16 two-path match within 1e-9
+  [PASS] peak staged rows == 1
+  [PASS] reordered single shard still norm 0.4 / P0 -0.25
+
+[10] Raw sum beyond the original float32 field range
+    compare overflow -> HTTP 400, error=gradient contribution of sample read #1 exceeds the torch.float32 field range (m
+  [PASS] compare returns a computation error (400) on field overflow
+    step overflow -> HTTP 200, rolled_back=True, error=gradient contribution of sample read #1 exceeds the torch.float32 field range (m
+  [PASS] overflow step rolls back
+  [PASS] rollback keeps step number, vectors and predictions
+
 ==============================================================================
-Demo checks: 23/23 passed
+Demo checks: 32/32 passed
 DEMO RESULT: ALL CHECKS PASSED
 Key evidence:
   * unequal shards [1,5] cancel exactly for product 0 across shards;
-  * two-path |delta norm|=1.39e-17, max|delta P|=0.00e+00 (requirement <= 1e-9);
+  * two-path |delta norm|=0.00e+00, max|delta P|=0.00e+00 (requirement <= 1e-9);
   * K=1 staging completes the full step and reports peak rows = 1;
+  * 2e16 opposing queries with small residuals: norm 0.4, P0 -> -0.25 on both paths, invariant to order/sharding/cap;
+  * raw shard sums beyond float32 range: compare errors, step rolls back;
   * failed steps roll back; query step/probabilities stay pre-update;
   * a later valid step commits and training continues.
 ==============================================================================

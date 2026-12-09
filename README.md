@@ -6,8 +6,8 @@
 
 - 框架：FastAPI 0.115 + Uvicorn 0.34 + Pydantic 2.10 + PyTorch 2.5.1（CPU 版）
 - 启动：Docker Compose（`api` 服务 + 可选 `demo` 一次性演示服务）
-- 试跑证据：`docs/demo-output.txt`（API 演示 23/23 项检查通过）、
-  `docs/pytest-output.txt`（37 项测试全部通过）、
+- 试跑证据：`docs/demo-output.txt`（API 演示 32/32 项检查通过）、
+  `docs/pytest-output.txt`（50 项测试全部通过）、
   `docs/equivalence-output.txt`（8 组两路等价场景全部通过）
 
 ---
@@ -29,24 +29,44 @@
 | 11 | 回报裁剪前范数 | 响应 `grad_norm_before_clip`（另附 `pre_clip_norm` 等别名），以及 `grad_norm_after_clip / clip_coef / clip_applied` |
 | 12 | 回报暂存梯度峰值行数 | `peak_staged_rows`（暂存表同时存在的最大行数，恒 ≤ `max_staged_rows`），另给 `flush_count` |
 | 13 | 回报求梯度时读取样本次数 | `sample_reads`，由 `CountingSampleReader` 在每条样本被读入梯度pass时自增，恰等于样本总数；另给 `shard_sample_counts` |
-| 14 | 整批参考 vs 分片训练同初值、均 float64、误差 ≤1e-9 | `POST /train/compare` 同一份初值分别跑 **torch autograd 全批参考**与**有界分片合并**，返回 `comparison.norm_abs_diff / max_param_abs_diff / match`；离线脚本 `scripts/check_equivalence.py` |
+| 14 | 整批参考 vs 分片训练同初值、均 float64、误差 ≤1e-9 | `POST /train/compare` 同一份初值分别跑**全批物化参考（PyTorch logits/BCE + 闭式梯度补偿合并）**与**有界分片合并**，返回 `comparison.norm_abs_diff / max_param_abs_diff / match`；离线脚本 `scripts/check_equivalence.py` |
 | 15 | 计算失败/非有限值退回整步 | 路由在锁内快照 `(P, step)`；任何异常或 `NaN/Inf`（查询、logit、梯度、更新后参数）都恢复快照，返回 `ok:false, rolled_back:true`；`/predict` 与 `GET /state` 仍是更新前的步号与点击概率 |
 | 16 | Docker Compose 启动 | `Dockerfile`（`python:3.11-slim` + `torch==2.5.1+cpu`）、`docker-compose.yml`（`api` 带 healthcheck；`demo` profile 跑演示） |
-| 17 | 不等长分片梯度抵消 + 退回后续训的 API 演示 | `demo/demo_api.py`（纯标准库，23 项断言）、`examples/curl_walkthrough.sh`、`docs/demo-output.txt` 实测记录 |
+| 17 | 不等长分片梯度抵消 + 2e16 回归 + 字段范围回滚的 API 演示 | `demo/demo_api.py`（纯标准库，32 项断言）、`examples/curl_walkthrough.sh`、`docs/demo-output.txt` 实测记录 |
 
 ### 关键语义说明：有界暂存合并算法
 
 ```
-stage   : 有序 dict[pid -> 梯度行]，容量 K（“暂存梯度表”）
-merged  : dict[pid -> 已 flush 的梯度行之和]（不受 K 限制的全局合并累加器）
+stage   : 有序 dict[pid -> 补偿累加行]，容量 K（“暂存梯度表”）
+merged  : dict[pid -> 已 flush 的补偿累加行之和]（不受 K 限制的全局合并累加器）
 对每条样本（单遍读取，reads += 1）：
     c = (sigmoid(P[pid]·q) - y) * q          # float64
-    if pid 在 stage:        stage[pid] += c
-    elif len(stage) < K:    stage[pid] = c
+    if pid 在 stage:        stage[pid] 补偿累加 c
+    elif len(stage) < K:    stage[pid] = 以 c 初始化的补偿累加
     else:                   flush(stage -> merged); stage.clear(); stage[pid] = c
     peak = max(peak, len(stage))
-结束后 flush 剩余 stage；G[pid] = merged[pid] / M
+结束后 flush 剩余 stage；G[pid] = (total+compensation)[pid] / M
 ```
+
+**为什么必须补偿求和（2e16 回归的根因）**：朴素 float64 加法在大小数之间会静默丢项，
+`1e16 + 1.0 == 1e16`。暂存容量只有 1 行时，商品 0 的 `+1e16` 先被 flush 进合并器，
+随后 `-1e16` 与两条小贡献（各 +1）在暂存行里相加：`-1e16 + 1 + 1 == -1e16`，
+再与合并器里的 `+1e16` 合并得到 0——于是接口报成功、商品向量却原地不动。
+所有暂存行、合并器与分片原始和都改用逐元素 **Neumaier（Kahan–Babuška）补偿求和**，
+且 flush 时把对方的 `total` 与 `compensation` 分别并入（不能先 `value()` 再相加，否则
+修正量会被再次舍入丢掉）。结果与样本顺序、分片切分、暂存行数上限（含 K=1）全部无关。
+
+**整批参考路径的顺序无关性**：原先参考路径直接用 PyTorch autograd 反传，其按商品
+汇聚本质是 `index_add` 式顺序累加，在 1e16 量级下同样顺序敏感（同一批样本重排后
+会得到 0/1/2 三种结果）。现参考路径仍一次性物化全批样本、用 PyTorch 计算 logits 与
+mean BCE，但梯度取闭式解 `(σ(z)−y)·q` 并用同一个补偿累加器按商品合并，保证两路
+在任意重排下都得到相同的 0.4 与 −0.25。
+
+**原字段（float32）数值范围防护**：原始暂存/分片字段为 float32。即使全部计算已在
+float64 完成，分片的**原始（未平均）按商品梯度和**仍必须落在 float32 有限范围内：
+单条贡献越界在读取时即拒绝；单条不越界但分片累加和越界在分片收尾时拒绝。
+此时即便全批 float64 梯度因跨片抵消而有限，`/train/compare` 也返回计算错误（HTTP 400），
+`/train/step` 返回整步回滚，步号、向量与预测保持原值。
 
 分片边界只用于统计 `shard_sample_counts` 与 `shard_partials_raw`（每个分片内各商品的**原始贡献和**，未除以 `M`），暂存表跨分片共享同一个 `K` 上限——即一次请求一个有界暂存过程。
 
@@ -61,6 +81,33 @@ merged  : dict[pid -> 已 flush 的梯度行之和]（不受 K 限制的全局�
 因此合并后 `G_0 = 0`（实测范数 `0.000e+00`），而全步范数来自其他商品。
 这正对应题目所述“同一商品跨分片梯度相互抵消”：**必须先按商品在全步范围内合并、再做一次全局裁剪和一次 SGD**；
 若按分片各自求均值/各自更新，抵消关系会被分片归一化和多次更新破坏。
+
+### 2e16 回归场景（暂存上限两行降到一行后“报成功但向量不更新”）
+
+从两个一维**零向量**商品出发（`/train/compare` 用 `initial_products: [[0.0],[0.0]]`），
+`lr=1`、`clip_threshold=0.25`、`max_staged_rows=1`：
+
+- 分片 1：商品 0、查询值 `2e16`、**未点击**（logit=0，σ=0.5 → 贡献 `+1e16`）；商品 1、零查询
+- 分片 2：商品 0、查询值 `2e16`、**已点击**（贡献 `−1e16`）；两条商品 0、查询值 `2`、未点击（各贡献 `+1`）
+
+商品 0 的原始贡献和为 `1e16 − 1e16 + 1 + 1 = 2`，全步 `M=5`，故均值梯度
+`G_0 = 2/5 = 0.4`，**裁剪前全局范数 = 0.4**；裁剪系数 `0.25/0.4 = 0.625`，
+一次 SGD 后**商品 0 新值 = `0 − 1·0.625·0.4 = −0.25`**。
+
+修复前朴素累加在 K=1 下把两个 +1 吞掉（范数变 0、向量不动）；修复后无论重排样本、
+改变分片切分（含单片）还是暂存只留一行，整批参考与分片训练两路的裁剪前范数都为
+`0.4`、商品 0 新值都为 `−0.25`，两路绝对误差均不超过 `1e-9`（引擎层对 5! 种排列
+× 4 种切分 × 3 种容量做了全组合测试）。
+
+### 字段范围防护（全批梯度有限也要报错/回滚）
+
+若某分片的**原始**按商品梯度和超出原 float32 字段的有限范围
+（`finfo(float32).max ≈ 3.4028e38`），例如两片各放查询 `1e39` 的未点击/已点击样本
+（单片原始和 ±5e38 越界，而全批 float64 均值梯度恰好抵消为 0、完全有限）：
+
+- `POST /train/compare` → HTTP 400，`ok:false`，错误信息含 `field range`；
+- `POST /train/step` → HTTP 200 操作结果体，`ok:false, rolled_back:true, committed:false`，
+  快照恢复后步号、商品向量与 `/predict` 的 logits/概率全部保持更新前原值。
 
 ---
 
@@ -182,7 +229,7 @@ pip install -r requirements.txt               # fastapi/uvicorn/pydantic
 
 # 另开终端：
 pip install -r requirements-dev.txt
-pytest -q                                     # 37 passed
+pytest -q                                     # 50 passed
 python scripts/check_equivalence.py          # 两路 1e-9 等价检查
 python3 demo/demo_api.py
 ```
@@ -197,19 +244,20 @@ python3 demo/demo_api.py
 
 ### 4.1 自动化测试与数值核对
 
-- `pytest -q`：**37 passed**（引擎等价性、K=1 合并正确性、裁剪、只读商品不更新、
+- `pytest -q`：**50 passed**（引擎等价性、K=1 合并正确性、补偿求和与跨 flush 残差保留、
+  2e16 回归的排列/分片/容量全组合不变量、裁剪、只读商品不更新、float32 字段范围防护、
   NaN/Inf/越界/维数/空步/非法超参、API 提交与计数、坏 pid 与 NaN 回滚、
   回滚后继续训练、别名、422、`/query` 别名）。记录：`docs/pytest-output.txt`。
 - `scripts/check_equivalence.py`：8 组场景（取消场景 K=1/2/16 + 5 组随机不等长分片，
   容量 1/2/3/7/64，裁剪阈值 0.03~10 覆盖不裁剪与强裁剪）**全部 PASS**：
-  - 取消场景两路裁剪前范数均为 `0.092281325792473`，`|Δnorm| = 1.388e-17`，`max|ΔP_new| = 0.0`；
-  - 随机场景最大 `|Δnorm| = 2.78e-17`、最大 `max|ΔP| = 2.78e-17`，远小于 `1e-9`；
+  - 两路现已共用同一补偿累加器，取消场景 `|Δnorm| = 0.0`、`max|ΔP_new| = 0.0`；
+  - 随机场景 `|Δnorm| = 0.0`、`max|ΔP| = 0.0`，远小于 `1e-9`；
   - 取消后 pid 0 的合并梯度 L2 = `0.000e+00`；
   - 所有张量 dtype 均为 `torch.float64`。记录：`docs/equivalence-output.txt`。
 
 ### 4.2 在线 API 演示（`demo/demo_api.py`，对运行中的 uvicorn）
 
-**23/23 项检查全部通过，退出码 0**，完整记录：`docs/demo-output.txt`。关键实测数字：
+**32/32 项检查全部通过，退出码 0**，完整记录：`docs/demo-output.txt`。关键实测数字：
 
 | 环节 | 实测结果 |
 |------|----------|
@@ -217,7 +265,7 @@ python3 demo/demo_api.py
 | 正交取消查询 | `q*=[0.2606, -0.5574, 0, 0]`，`P[0]·q* = 0.000e+00` |
 | 两片 pid0 原始贡献和 | `[0, 0, 0, 0]`（float64 精确抵消） |
 | `/train/compare` 裁剪前范数（参考/分片） | `0.092281325792473 / 0.092281325792473` |
-| 1e-9 核对 | `|Δnorm|=1.388e-17`，`max|ΔP_new|=0.000e+00`，`|Δloss|=0` → `match=true` |
+| 1e-9 核对 | `|Δnorm|=0.0`，`max|ΔP_new|=0.000e+00`，`|Δloss|=0` → `match=true` |
 | 裁剪（阈值 0.05） | `clip_coef=0.541821`，`clip_applied=true` |
 | K=1 计数 | `peak_staged_rows=1`、`sample_reads=6`、`shard_sample_counts=[1,5]` |
 | 正式 `/train/step` | step `0→1`，范数/系数与 compare 完全一致，pre-update mean BCE `0.697033246367549` |
@@ -226,6 +274,8 @@ python3 demo/demo_api.py
 | NaN 查询步骤 | `rolled_back=true`，`non-finite value encountered in query ...`，step 仍为 1 |
 | 后续有效步骤（K=2） | step `1→2`，`peak_staged_rows=2`，`sample_reads=5`，范数 `0.111290718327608` |
 | 续训后 `/predict` 探针 | step=2，概率变为 `0.4798224218654433`（训练确实恢复） |
+| 2e16 回归（零向量、K=1） | 两路裁剪前范数均 `0.4`、商品 0 新值均 `-0.25`，重排为单片后不变，`match=true` |
+| float32 字段越界（±1e39 两片抵消） | compare HTTP 400 报 `field range`；step 回滚，步号/向量/预测保持原值 |
 
 另外实测：扩展别名（`productId/queryVector/click_label/learningRate/threshold/max_staged_row_count`）
 请求成功；`examples/curl_walkthrough.sh` 退出码 0，其中 compare `"match": true`、坏 pid `"rolled_back": true`；
@@ -241,13 +291,15 @@ python3 demo/demo_api.py
 4. 样本三要素与点积 logit ✅
 5. BCE 按全步样本均值 ✅（全局 `M` 分母；专门测试覆盖）
 6. 先按商品合并、再全局 L2 裁剪、一次 SGD ✅（顺序在代码与测试中固定）
-7. 仅一行容量也算完 ✅（K=1 flush 策略；单测/接口/演示/离线脚本四重验证）
+7. 仅一行容量也算完 ✅（K=1 flush 策略 + Neumaier 补偿求和；单测/接口/演示/离线脚本四重验证）
 8. 回报裁剪前范数、峰值暂存行数、读取样本次数 ✅（三个字段均在成功响应与 compare 中）
-9. 整批参考与分片训练同初值、均 float64、误差 ≤1e-9 ✅（实测 ≤2.8e-17；`/train/compare` 可复跑）
-10. 失败/非有限值退回整步；步号与点击概率保持更新前结果 ✅（快照恢复 + `/predict` 验证 + 演示第 6/7 节）
+9. 整批参考与分片训练同初值、均 float64、误差 ≤1e-9 ✅（本场景实测误差为 0；`/train/compare` 可复跑；两路均顺序无关）
+10. 失败/非有限值退回整步；步号与点击概率保持更新前结果 ✅（快照恢复 + `/predict` 验证 + 演示第 6/7/10 节）
 11. Docker Compose 启动 ✅（`Dockerfile` + `docker-compose.yml` + demo profile）
-12. API 演示不等长分片梯度抵消与退回后续训 ✅（`demo/demo_api.py` 23/23，附实测记录）
-13. 交付前核对改动并试跑、写清功能/结果/余项 ✅（本文件 + `docs/` 证据 + 测试）
+12. API 演示不等长分片梯度抵消、2e16 回归与字段范围回滚 ✅（`demo/demo_api.py` 32/32，附实测记录）
+13. 2e16 大小数吞没问题修复 ✅（补偿求和；任意排列/分片/容量下范数 0.4、商品 0 新值 −0.25，误差 ≤1e-9）
+14. 分片原始梯度和超出原 float32 字段范围即失败 ✅（即使全批梯度有限：compare 计算错误、step 回滚保状态）
+15. 交付前核对改动并试跑、写清功能/结果/余项 ✅（本文件 + `docs/` 证据 + 测试）
 
 ---
 
@@ -263,22 +315,22 @@ python3 demo/demo_api.py
 ├── .dockerignore / .gitignore
 ├── app/
 │   ├── main.py                 # FastAPI 路由、锁、快照/回滚编排、compare
-│   ├── engine.py               # float64 数学：参考 autograd、有界暂存合并、裁剪、计数
+│   ├── engine.py               # float64 数学：补偿求和、全批参考、有界暂存合并、字段范围防护、裁剪、计数
 │   ├── models.py               # Pydantic  schema 与多别名兼容
 │   └── state.py                # 进程内商品矩阵/步号/锁/重置
 ├── tests/
-│   ├── test_engine.py          # 引擎与数值不变量（26 项，含参数化）
-│   └── test_api.py             # HTTP/回滚/别名/续训（11 项）
+│   ├── test_engine.py          # 引擎与数值不变量（含 2e16 全组合与 float32 越界）
+│   └── test_api.py             # HTTP/回滚/别名/续训/2e16 端到端
 ├── scripts/
 │   ├── check_equivalence.py   # 两路 1e-9 离线核对（8 场景）
 │   └── run_local.sh            # 本机 uvicorn 启动脚本
 ├── demo/
-│   └── demo_api.py             # 纯标准库端到端演示（23 项断言，也作 Compose demo 服务命令）
+│   └── demo_api.py             # 纯标准库端到端演示（32 项断言，也作 Compose demo 服务命令）
 ├── examples/
 │   └── curl_walkthrough.sh    # curl 主流程走查
 ├── docs/
-│   ├── demo-output.txt         # 在线演示真实输出（23/23）
-│   ├── pytest-output.txt       # 37 passed
+│   ├── demo-output.txt         # 在线演示真实输出（32/32）
+│   ├── pytest-output.txt       # 50 passed
 │   └── equivalence-output.txt  # 8 场景等价核对输出
 └── README.md                   # 本交付报告
 ```
@@ -294,7 +346,7 @@ python3 demo/demo_api.py
    `docker-compose.yml` 已通过 YAML 解析与服务/端口/profile/healthcheck 结构核对，
    Dockerfile 中两条 pip 安装命令的索引与版本均已在本地成功安装。
    **建议交付环境执行一次**：`docker compose up -d --build && docker compose --profile demo run --rm demo`，
-   预期与 `docs/demo-output.txt` 一致（23/23）。
+   预期与 `docs/demo-output.txt` 一致（32/32）。
 2. 状态为**单进程内存态 + 单 worker + 进程内锁**（与“单步训练 API”定位一致，Compose 只起一个 api 副本）；
    若未来多副本/重启不丢状态，需要把商品向量与步号外置（如卷/数据库），当前未做。
 3. 默认预置矩阵的具体数值由固定 seed + torch CPU Generator 决定（不同 torch 大版本的 RNG 若有变化，

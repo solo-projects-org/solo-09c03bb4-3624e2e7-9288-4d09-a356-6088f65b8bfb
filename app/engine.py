@@ -2,8 +2,11 @@
 
 Conventions (fixed by the task):
 
-* Everything is computed in ``torch.float64`` on CPU, from the same initial
-  product matrix for the whole-batch reference and the sharded path.
+* The whole step is computed in ``torch.float64`` on CPU, from the same initial
+  product matrix for the whole-batch reference and the sharded path.  The
+  original streaming/staging store used a narrower field
+  (:data:`RAW_FIELD_DTYPE`, ``torch.float32``); its finite range is still the
+  validity contract for a *shard's raw (un-averaged) per-product sums*.
 * Sample ``i``: product id ``pid``, query vector ``q`` and click label ``y``
   in ``{0, 1}``.  The logit is ``z = P[pid] . q``.
 * The loss is binary cross-entropy with logits, averaged over **all samples
@@ -14,6 +17,21 @@ Conventions (fixed by the task):
   then one global L2 norm is taken over the whole product matrix and global
   norm clipping is applied, then a single SGD update
   ``P <- P - lr * clip(G)``.
+
+Numerical-stability notes (the 2e16 / one-row-stage regression):
+
+* Naive streaming addition loses small contributions next to huge ones
+  (``1e16 + 1 == 1e16`` even in float64).  With a one-row stage the opposing
+  ``+1e16`` / ``-1e16`` contributions were merged *before* the small residual
+  terms were added, so they were swallowed, the step reported success and the
+  product vector never moved.  Every per-product running sum therefore uses
+  Neumaier compensated summation (:class:`CompensatedSum`); the result is
+  independent of sample order, sharding and the staging-row cap.
+* If a shard's raw per-product sum is outside the original float32 field's
+  finite range, the step cannot be represented by that field and fails with
+  :class:`StepComputationError` -- even when the full-batch float64 gradient
+  would be finite (e.g. two shards cancel).  The API turns this into a
+  computation error on compare and a rolled-back step on train.
 
 The sharded path streams sample records through :class:`CountingSampleReader`
 and merges contributions with :class:`BoundedStagedMerger`, whose staging
@@ -34,6 +52,14 @@ import torch.nn.functional as F
 
 DTYPE = torch.float64
 TOLERANCE = 1e-9
+
+# The original streaming/staging field was float32.  All arithmetic now runs
+# in float64, but a shard's RAW (un-averaged) per-product gradient sum must
+# still fit in that field's finite range; otherwise the stored record could
+# never have been represented there and the step must fail -- even if the
+# full-batch float64 gradient happens to be finite.
+RAW_FIELD_DTYPE = torch.float32
+RAW_FIELD_FINITE_MAX = float(torch.finfo(RAW_FIELD_DTYPE).max)
 
 
 class StepComputationError(RuntimeError):
@@ -95,6 +121,56 @@ def global_l2_norm(matrix: torch.Tensor) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Neumaier compensated summation
+# ---------------------------------------------------------------------------
+
+class CompensatedSum:
+    """Element-wise Neumaier (Kahan-Babuska) compensated running sum.
+
+    Plain float64 addition silently drops small terms next to large ones
+    (``1e16 + 1.0 == 1e16``).  When the staging table holds only one row, an
+    opposing ``+1e16`` / ``-1e16`` pair can be merged before the small
+    residual contributions arrive; without compensation those residuals are
+    lost, the step still "succeeds" and the product vector never updates.
+    Keeping a per-element correction term makes the final sum independent of
+    insertion order and of where the bounded stage flushes.
+    """
+
+    __slots__ = ("total", "compensation")
+
+    def __init__(self, dim: int):
+        self.total = torch.zeros(dim, dtype=DTYPE)
+        self.compensation = torch.zeros(dim, dtype=DTYPE)
+
+    def add(self, value: torch.Tensor) -> None:
+        value = value.to(dtype=DTYPE)
+        larger = torch.abs(self.total) >= torch.abs(value)
+        # c += (t_big - (t_big + x)) + x_small  -- the part of x that was lost.
+        lost = torch.where(
+            larger,
+            (self.total - (self.total + value)) + value,
+            (value - (value + self.total)) + self.total,
+        )
+        self.compensation = self.compensation + lost
+        self.total = self.total + value
+
+    def absorb(self, other: "CompensatedSum") -> None:
+        """Merge another compensated sum without losing either correction.
+
+        Materialising ``other.value()`` first would re-round and drop the
+        small correction term next to the large total (the same failure mode
+        as naive addition), so the total and the compensation are folded in
+        as two separate contributions and their corrections survive every
+        bounded-stage flush.
+        """
+        self.add(other.total)
+        self.add(other.compensation)
+
+    def value(self) -> torch.Tensor:
+        return self.total + self.compensation
+
+
+# ---------------------------------------------------------------------------
 # Counting reader + bounded staged merger
 # ---------------------------------------------------------------------------
 
@@ -125,6 +201,11 @@ class BoundedStagedMerger:
     stage is full, all staged rows are flushed into the unbounded ``merged``
     accumulator and the new row takes the freed slot.  The peak number of
     rows ever present in the stage is recorded in :attr:`peak_rows`.
+
+    Every running sum (both staged rows and flushed accumulator rows) is a
+    :class:`CompensatedSum`, so flushing a row mid-way through a product's
+    contributions cannot drop small terms next to large ones regardless of
+    the cap (including ``max_rows == 1``), the sharding or the sample order.
     """
 
     def __init__(self, max_rows: int, dim: int):
@@ -132,36 +213,42 @@ class BoundedStagedMerger:
             raise StepComputationError("max_staged_rows must be an integer >= 1")
         self.max_rows = int(max_rows)
         self.dim = int(dim)
-        self.stage: dict[int, torch.Tensor] = {}
-        self.merged: dict[int, torch.Tensor] = {}
+        self.stage: dict[int, CompensatedSum] = {}
+        self.merged: dict[int, CompensatedSum] = {}
         self.peak_rows = 0
         self.flush_count = 0
 
     def add(self, product_id: int, contribution: torch.Tensor) -> None:
         if product_id in self.stage:
-            # Out-of-place add: never mutate a tensor that may be shared.
-            self.stage[product_id] = self.stage[product_id] + contribution
+            # Out-of-place compensated add: never mutate a tensor that may be shared.
+            self.stage[product_id].add(contribution)
         elif len(self.stage) < self.max_rows:
-            self.stage[product_id] = contribution.detach().clone()
+            row = CompensatedSum(self.dim)
+            row.add(contribution.detach())
+            self.stage[product_id] = row
         else:
             self._flush()
-            self.stage[product_id] = contribution.detach().clone()
+            row = CompensatedSum(self.dim)
+            row.add(contribution.detach())
+            self.stage[product_id] = row
         if len(self.stage) > self.peak_rows:
             self.peak_rows = len(self.stage)
 
     def _flush(self) -> None:
-        for product_id, row in self.stage.items():
+        for product_id, staged_sum in self.stage.items():
             if product_id in self.merged:
-                self.merged[product_id] = self.merged[product_id] + row
+                self.merged[product_id].absorb(staged_sum)
             else:
-                self.merged[product_id] = row.detach().clone()
+                carried = CompensatedSum(self.dim)
+                carried.absorb(staged_sum)
+                self.merged[product_id] = carried
         self.stage.clear()
         self.flush_count += 1
 
     def finalize(self) -> dict[int, torch.Tensor]:
         """Flush the residual stage and return the global per-product sums."""
         self._flush()
-        return self.merged
+        return {pid: running.value().detach().clone() for pid, running in self.merged.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +286,7 @@ class ShardedReport:
 
 
 # ---------------------------------------------------------------------------
-# Path 1: whole-batch reference with PyTorch autograd
+# Path 1: whole-batch reference
 # ---------------------------------------------------------------------------
 
 def reference_whole_batch(
@@ -208,11 +295,18 @@ def reference_whole_batch(
     lr: float,
     clip_threshold: float,
 ) -> PathResult:
-    """Compute the full-step update in one shot with float64 autograd.
+    """Compute the full-step update in one materialised float64 batch.
 
-    All samples are materialised together and ``BCEWithLogitsLoss(mean)`` is
-    differentiated against the product matrix.  This is the oracle that the
-    sharded bounded-staging path must match within ``1e-9``.
+    All samples are materialised together; logits and the mean BCE loss are
+    evaluated in one shot with PyTorch.  The gradient, however, is the closed
+    form ``(sigmoid(z) - y) * q`` accumulated per product with the same
+    :class:`CompensatedSum` as the streaming path: plain autograd reverse-mode
+    accumulation (``index_add`` over the gathered rows) is summation-order
+    sensitive in float64, so at magnitudes such as ``1e16`` it can return
+    ``0.0``, ``1.0`` or ``2.0`` for the same batch depending on row order.
+    Compensated accumulation makes this oracle independent of sample order and
+    keeps it an exact, independently materialised counterpart of the sharded
+    bounded-staging path (the two must match within ``1e-9``).
     """
     _validate_hparams(lr, clip_threshold, max_staged_rows=1)
     p0 = _as_float64(products0)
@@ -233,8 +327,8 @@ def reference_whole_batch(
         queries[i] = q
         labels[i] = float(label)
 
-    # Same initial values, cloned so autograd never touches the caller's matrix.
-    parameters = p0.detach().clone().requires_grad_(True)
+    # Same initial values, cloned so the caller's matrix is never touched.
+    parameters = p0.detach().clone()
     logits = (parameters[pids] * queries).sum(dim=1)
     ensure_finite(logits, "reference logits")
 
@@ -242,7 +336,23 @@ def reference_whole_batch(
     if not bool(torch.isfinite(loss)):
         raise StepComputationError("reference loss is non-finite")
 
-    (grad,) = torch.autograd.grad(loss, parameters)
+    # Closed-form per-sample BCE gradient contributions, then order-independent
+    # per-product compensated sums (mean over the whole step, like the shard path).
+    factors = torch.sigmoid(logits) - labels
+    contributions = factors.unsqueeze(dim=1) * queries
+    ensure_finite(contributions, "reference gradient contributions")
+
+    running: dict[int, CompensatedSum] = {}
+    for i in range(contributions.shape[0]):
+        pid = int(pids[i])
+        if pid not in running:
+            running[pid] = CompensatedSum(dim)
+        running[pid].add(contributions[i].detach())
+
+    grad = torch.zeros((n_products, dim), dtype=DTYPE)
+    total_samples = len(samples)
+    for pid, row_sum in running.items():
+        grad[pid] = row_sum.value() / float(total_samples)
     ensure_finite(grad, "reference gradient")
 
     norm_before = global_l2_norm(grad)
@@ -305,12 +415,13 @@ def run_sharded_step(
     seen_set: set[int] = set()
 
     current_shard = -1
-    partial: dict[int, torch.Tensor] = {}
+    partial: dict[int, CompensatedSum] = {}
     shard_count = 0
     for shard_index, sample in reader.read_all():
         if shard_index != current_shard:
             if current_shard >= 0:
-                shard_partials.append(partial)
+                closed = _close_shard_partial(partial, current_shard)
+                shard_partials.append(closed)
                 shard_counts.append(shard_count)
             current_shard = shard_index
             partial = {}
@@ -331,12 +442,22 @@ def run_sharded_step(
         factor = probability - torch.tensor(float(label), dtype=DTYPE)
         contribution = factor * q
         ensure_finite(contribution, f"gradient contribution of sample read #{read_no}")
+        # A single raw contribution must already be representable by the
+        # original float32 staging field; otherwise it would have overflowed
+        # before any (possibly cancelling) later contribution could arrive.
+        if bool(torch.any(torch.abs(contribution) > RAW_FIELD_FINITE_MAX)):
+            offending = float(torch.max(torch.abs(contribution)))
+            raise StepComputationError(
+                f"gradient contribution of sample read #{read_no} exceeds the "
+                f"{RAW_FIELD_DTYPE} field range (max |element|={offending:.6e}, "
+                f"limit={RAW_FIELD_FINITE_MAX:.6e})"
+            )
 
         merger.add(pid, contribution)
 
         if pid not in partial:
-            partial[pid] = torch.zeros(dim, dtype=DTYPE)
-        partial[pid] = partial[pid] + contribution
+            partial[pid] = CompensatedSum(dim)
+        partial[pid].add(contribution)
 
         if pid not in seen_set:
             seen_set.add(pid)
@@ -347,8 +468,8 @@ def run_sharded_step(
         queries_all.append(q)
         labels_all.append(float(label))
 
-    # Close the final shard.
-    shard_partials.append(partial)
+    # Close the final shard (also validates its raw sums against the field range).
+    shard_partials.append(_close_shard_partial(partial, current_shard))
     shard_counts.append(shard_count)
 
     total_samples = reader.reads
@@ -483,6 +604,41 @@ def _as_float64(matrix: torch.Tensor) -> torch.Tensor:
     if matrix.ndim != 2:
         raise StepComputationError("product vectors must be a 2D matrix [n_products, dim]")
     return matrix
+
+
+def _ensure_raw_sum_in_field_range(
+    row: torch.Tensor, product_id: int, shard_index: int
+) -> None:
+    """Reject shard raw (un-averaged) sums the original field cannot hold.
+
+    The original streaming/staging field is float32
+    (:data:`RAW_FIELD_DTYPE`).  A shard's per-product raw gradient sum must
+    stay inside its finite range even though the merge now accumulates in
+    float64: if it does not, the record could never have been represented by
+    that field and the step fails -- irrespective of whether the full-batch
+    float64 gradient would cancel back to a finite value.
+    """
+    ensure_finite(row, f"shard {shard_index} raw gradient sum for product {product_id}")
+    if bool(torch.any(torch.abs(row) > RAW_FIELD_FINITE_MAX)):
+        offending = float(torch.max(torch.abs(row)))
+        raise StepComputationError(
+            f"shard {shard_index} raw gradient sum for product {product_id} "
+            f"exceeds the {RAW_FIELD_DTYPE} field range "
+            f"(max |element|={offending:.6e}, limit={RAW_FIELD_FINITE_MAX:.6e}); "
+            "step rejected even though the full-batch gradient may be finite"
+        )
+
+
+def _close_shard_partial(
+    partial: dict[int, "CompensatedSum"], shard_index: int
+) -> dict[int, torch.Tensor]:
+    """Materialise one shard's per-product raw sums and validate their range."""
+    closed: dict[int, torch.Tensor] = {}
+    for pid, running in partial.items():
+        row = running.value().detach().clone()
+        _ensure_raw_sum_in_field_range(row, product_id=pid, shard_index=shard_index)
+        closed[pid] = row
+    return closed
 
 
 def _validate_hparams(lr: float, clip_threshold: float, max_staged_rows: int) -> None:

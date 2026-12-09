@@ -3,6 +3,7 @@ cancellation, clipping, read counting and failure detection."""
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import pytest
@@ -10,7 +11,9 @@ import torch
 
 from app.engine import (
     TOLERANCE,
+    RAW_FIELD_FINITE_MAX,
     BoundedStagedMerger,
+    CompensatedSum,
     SampleRecord,
     StepComputationError,
     compare_paths,
@@ -207,3 +210,145 @@ def test_linearity_of_mean_denominator(products):
         rel_tol=1e-12,
         abs_tol=1e-14,
     )
+
+
+# ---------------------------------------------------------------------------
+# Regression: 2e16 samples with the staging cap reduced from two rows to one
+# used to report success while product 0's vector never moved (small
+# contributions were swallowed next to the huge opposing pair).
+# ---------------------------------------------------------------------------
+
+BIG_Q = 2e16
+
+
+def huge_shards():
+    """Two shards, one-dimensional zero initial vectors (5 samples total)."""
+    shard_1 = [
+        SampleRecord(0, [BIG_Q], 0),   # unclicked: contribution +1e16
+        SampleRecord(1, [0.0], 0),     # zero query on product 1
+    ]
+    shard_2 = [
+        SampleRecord(0, [BIG_Q], 1),   # clicked:     contribution -1e16
+        SampleRecord(0, [2.0], 0),     # +1
+        SampleRecord(0, [2.0], 0),     # +1
+    ]
+    return [shard_1, shard_2]
+
+
+def zero_products():
+    return torch.zeros((2, 1), dtype=torch.float64)
+
+
+@pytest.mark.parametrize("cap", [1, 2])
+def test_huge_samples_one_row_stage_update_product_zero(cap):
+    p0 = zero_products()
+    shards = huge_shards()
+    report = run_sharded_step(p0, shards, lr=1.0, clip_threshold=0.25,
+                              max_staged_rows=cap)
+    r = report.result
+    assert report.peak_staged_rows <= cap
+    # Merged pid-0 raw sum: 1e16 - 1e16 + 1 + 1 = 2; mean over 5 samples = 0.4.
+    assert math.isclose(r.grad_norm_before_clip, 0.4, abs_tol=1e-9)
+    assert math.isclose(float(r.grad_full[0][0]), 0.4, abs_tol=1e-9)
+    # clip coefficient 0.25 / 0.4 = 0.625 -> P0_new = 0 - 1 * 0.625 * 0.4 = -0.25.
+    assert math.isclose(float(r.products_after[0][0]), -0.25, abs_tol=1e-9)
+    # Product 1 received no non-zero contribution.
+    assert float(r.products_after[1][0]) == 0.0
+
+
+@pytest.mark.parametrize("cap", [1, 2, 3])
+def test_huge_samples_invariant_under_order_and_sharding(cap):
+    p0 = zero_products()
+    flat = [s for shard in huge_shards() for s in shard]
+    for perm in itertools.permutations(range(len(flat))):
+        ordered = [flat[i] for i in perm]
+        for cut in (1, 2, 3, 4):
+            shards = [ordered[:cut], ordered[cut:]]
+            report = run_sharded_step(p0, shards, 1.0, 0.25, cap)
+            assert math.isclose(
+                report.result.grad_norm_before_clip, 0.4, abs_tol=1e-9
+            )
+            assert math.isclose(
+                float(report.result.products_after[0][0]), -0.25, abs_tol=1e-9
+            )
+    # Also as a single shard.
+    report = run_sharded_step(p0, [flat], 1.0, 0.25, cap)
+    assert math.isclose(report.result.grad_norm_before_clip, 0.4, abs_tol=1e-9)
+    assert math.isclose(float(report.result.products_after[0][0]), -0.25, abs_tol=1e-9)
+
+
+def test_huge_samples_compare_paths_match_within_1e_9():
+    p0 = zero_products()
+    shards = huge_shards()
+    flat = [s for shard in shards for s in shard]
+    ref, sharded, cmp = compare_paths(
+        p0, flat, shards, lr=1.0, clip_threshold=0.25, max_staged_rows=1
+    )
+    assert cmp.norm_abs_diff <= TOLERANCE
+    assert cmp.max_param_abs_diff <= TOLERANCE
+    assert cmp.match
+    assert math.isclose(ref.grad_norm_before_clip, 0.4, abs_tol=1e-9)
+    assert math.isclose(float(ref.products_after[0][0]), -0.25, abs_tol=1e-9)
+
+
+def test_compensated_sum_keeps_small_residual_beside_huge_terms():
+    # Direct unit check of the summation primitive the merger relies on:
+    # the small term added next to 1e16 must not be lost when the huge
+    # opposite term arrives afterwards.
+    cs = CompensatedSum(dim=1)
+    for value in (1e16, 1.0, -1e16, 1.0):
+        cs.add(torch.tensor([value], dtype=torch.float64))
+    assert float(cs.value()[0]) == 2.0
+    # Naive float64 addition loses the first +1 and returns 1.0 here.
+    naive = 0.0
+    for value in (1e16, 1.0, -1e16, 1.0):
+        naive += value
+    assert naive == 1.0
+
+
+def test_merger_capacity_one_preserves_residual_across_flushes():
+    # +1e16 flushed out, then -1e16 + 1 + 1 staged: the residual 2 must survive.
+    merger = BoundedStagedMerger(max_rows=1, dim=1)
+    merger.add(0, torch.tensor([1e16], dtype=torch.float64))
+    merger.add(1, torch.tensor([0.0], dtype=torch.float64))  # forces flush of pid 0
+    merger.add(0, torch.tensor([-1e16], dtype=torch.float64))
+    merger.add(0, torch.tensor([1.0], dtype=torch.float64))
+    merger.add(0, torch.tensor([1.0], dtype=torch.float64))
+    merged = merger.finalize()
+    assert float(merged[0][0]) == 2.0
+    assert float(merged[1][0]) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Field-range guard: shard raw sums / raw contributions beyond the original
+# float32 field must fail, even when the full-batch float64 gradient is finite.
+# ---------------------------------------------------------------------------
+
+def test_overflowing_contribution_rejected_while_full_batch_finite():
+    p0 = zero_products()
+    shards = [
+        [SampleRecord(0, [1e39], 0)],   # raw contribution +5e38 > float32 max
+        [SampleRecord(0, [1e39], 1)],   # -5e38; full-batch mean cancels to 0
+    ]
+    flat = [s for shard in shards for s in shard]
+    ref = reference_whole_batch(p0, flat, lr=1.0, clip_threshold=0.25)
+    assert bool(torch.isfinite(ref.grad_full).all())
+    assert float(ref.grad_full[0][0]) == 0.0
+
+    with pytest.raises(StepComputationError, match="field range"):
+        run_sharded_step(p0, shards, 1.0, 0.25, max_staged_rows=1)
+    with pytest.raises(StepComputationError, match="field range"):
+        compare_paths(p0, flat, shards, 1.0, 0.25, max_staged_rows=1)
+
+
+def test_overflowing_shard_sum_rejected_even_when_each_contribution_in_range():
+    p0 = zero_products()
+    # Each contribution is 2e38 (< 3.4028e38 float32 max) but the shard's raw
+    # per-product sum is 4e38, which no float32 field could hold.
+    shards = [
+        [SampleRecord(0, [4e38], 0), SampleRecord(0, [4e38], 0)],
+        [SampleRecord(1, [0.0], 0)],
+    ]
+    assert 2e38 < RAW_FIELD_FINITE_MAX < 4e38
+    with pytest.raises(StepComputationError, match="field range"):
+        run_sharded_step(p0, shards, 1.0, 0.25, max_staged_rows=1)

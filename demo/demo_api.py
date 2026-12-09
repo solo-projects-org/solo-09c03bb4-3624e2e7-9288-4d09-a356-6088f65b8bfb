@@ -11,15 +11,21 @@ It exercises, against a running server:
      product receives exactly opposing gradient contributions across shards
      (cross-shard gradient cancellation);
   3. ``POST /train/compare`` proving the sharded bounded-staging path and the
-     whole-batch autograd reference agree on pre-clip norm and every new
-     parameter within 1e-9 (K=1, i.e. only one staged row fits);
+     whole-batch reference agree on pre-clip norm and every new parameter
+     within 1e-9 (K=1, i.e. only one staged row fits);
   4. the real ``POST /train/step`` commit with the same payload/counters;
   5. a failed step (unknown product id) -> whole-step rollback, followed by a
      ``/predict`` query showing the step number and click probabilities are
      still the pre-update values;
   6. a non-finite (NaN query) step -> rollback as well;
   7. a valid continuation step -> step counter advances and probabilities move,
-     i.e. training resumes normally after the rollbacks.
+     i.e. training resumes normally after the rollbacks;
+  8. the 2e16 one-row-stage regression: huge opposing queries plus small
+     residuals must keep pre-clip norm 0.4 and move product 0 to -0.25, under
+     any order / sharding / staging cap, on both compare paths;
+  9. a raw shard sum outside the original float32 field range must fail
+     compare (HTTP 400) and roll back /train/step even when the full-batch
+     float64 gradient is finite.
 
 Usage:
     python3 demo/demo_api.py [--base-url http://127.0.0.1:8000]
@@ -152,7 +158,7 @@ def main() -> int:
           max(abs(x) for x in cancel_sum) == 0.0, "sum vector is exactly zero in float64")
 
     # 4) Two-path equivalence ------------------------------------------------
-    print("\n[4] POST /train/compare  (whole-batch autograd vs sharded K=1 staging)")
+    print("\n[4] POST /train/compare  (whole-batch reference vs sharded K=1 staging)")
     status, cmp_body = call(base, "POST", "/train/compare", payload)
     ref, sh, comp = {}, {}, {}
     check("compare HTTP 200", status == 200 and cmp_body.get("ok") is True, f"status={status}")
@@ -284,6 +290,93 @@ def main() -> int:
     check("training resumed: click probability moved after the valid step",
           pred_final.get("probabilities") != pre_probs)
 
+    # 9) 2e16 regression: one-row stage must not swallow the small residual ----
+    print("\n[9] 2e16 regression: zero 1-D vectors, one-row staging cap")
+    huge = {
+        "initial_products": [[0.0], [0.0]],
+        "shards": [
+            [
+                {"product_id": 0, "query": [2e16], "label": 0},
+                {"product_id": 1, "query": [0.0], "label": 0},
+            ],
+            [
+                {"product_id": 0, "query": [2e16], "label": 1},
+                {"product_id": 0, "query": [2.0], "label": 0},
+                {"product_id": 0, "query": [2.0], "label": 0},
+            ],
+        ],
+        "lr": 1.0,
+        "clip_threshold": 0.25,
+        "max_staged_rows": 1,
+    }
+    status, huge_cmp = call(base, "POST", "/train/compare", huge)
+    check("2e16 compare HTTP 200", status == 200 and huge_cmp.get("ok") is True,
+          f"status={status}")
+    if status == 200:
+        hcomp = huge_cmp["comparison"]
+        href = huge_cmp["reference_whole_batch"]
+        hsh = huge_cmp["sharded_bounded_staging"]
+        print(f"    pre-clip norm ref={href['grad_norm_before_clip']!r} "
+              f"sharded={hsh['grad_norm_before_clip']!r}")
+        print(f"    product 0 new value ref={href['products_after'][0][0]!r} "
+              f"sharded={hsh['products_after'][0][0]!r}")
+        check("both paths pre-clip norm == 0.4 (|err| <= 1e-9)",
+              abs(href["grad_norm_before_clip"] - 0.4) <= 1e-9
+              and abs(hsh["grad_norm_before_clip"] - 0.4) <= 1e-9)
+        check("both paths product 0 new value == -0.25 (|err| <= 1e-9)",
+              abs(href["products_after"][0][0] + 0.25) <= 1e-9
+              and abs(hsh["products_after"][0][0] + 0.25) <= 1e-9)
+        check("2e16 two-path match within 1e-9", hcomp["match"] is True
+              and hcomp["norm_abs_diff"] <= 1e-9 and hcomp["max_param_abs_diff"] <= 1e-9)
+        check("peak staged rows == 1", hsh["peak_staged_rows"] == 1)
+
+    # Reorder into a single reversed shard: numbers must be unchanged.
+    flat_huge = [s for shard in huge["shards"] for s in shard]
+    reordered = dict(huge, shards=[list(reversed(flat_huge))], max_staged_rows=1)
+    status, re_cmp = call(base, "POST", "/train/compare", reordered)
+    check("reordered single shard still norm 0.4 / P0 -0.25",
+          status == 200 and re_cmp.get("comparison", {}).get("match") is True
+          and abs(re_cmp["sharded_bounded_staging"]["grad_norm_before_clip"] - 0.4) <= 1e-9
+          and abs(re_cmp["sharded_bounded_staging"]["products_after"][0][0] + 0.25) <= 1e-9)
+
+    # 10) Field-range guard: overflowing raw shard sum fails both paths --------
+    print("\n[10] Raw sum beyond the original float32 field range")
+    overflow = {
+        "shards": [
+            [{"product_id": 0, "query": [1e39, 0.0, 0.0, 0.0], "label": 0}],
+            [{"product_id": 0, "query": [1e39, 0.0, 0.0, 0.0], "label": 1}],
+        ],
+        "lr": 1.0,
+        "clip_threshold": 0.25,
+        "max_staged_rows": 1,
+    }
+    status, ov_cmp = call(base, "POST", "/train/compare", overflow)
+    print(f"    compare overflow -> HTTP {status}, error="
+          f"{ov_cmp.get('error', {}).get('message', '')[:80]}")
+    check("compare returns a computation error (400) on field overflow",
+          status == 400 and ov_cmp.get("ok") is False
+          and "field range" in ov_cmp.get("error", {}).get("message", ""))
+
+    pre_state = call(base, "GET", "/state")[1]
+    pre_probe = call(base, "POST", "/predict",
+                     {"samples": [{"product_id": 1,
+                                   "query": [0.35, -0.25, 0.15, 0.10], "label": 1}]})[1]
+    status, ov_step = call(base, "POST", "/train/step", overflow)
+    print(f"    step overflow -> HTTP {status}, rolled_back={ov_step.get('rolled_back')}, "
+          f"error={ov_step.get('error', {}).get('message', '')[:80]}")
+    post_state = call(base, "GET", "/state")[1]
+    post_probe = call(base, "POST", "/predict",
+                      {"samples": [{"product_id": 1,
+                                    "query": [0.35, -0.25, 0.15, 0.10], "label": 1}]})[1]
+    check("overflow step rolls back", status == 200 and ov_step.get("rolled_back") is True
+          and ov_step.get("committed") is False
+          and "field range" in ov_step.get("error", {}).get("message", ""))
+    check("rollback keeps step number, vectors and predictions",
+          post_state.get("step") == pre_state.get("step")
+          and post_state.get("products") == pre_state.get("products")
+          and post_probe.get("probabilities") == pre_probe.get("probabilities")
+          and post_probe.get("logits") == pre_probe.get("logits"))
+
     # Summary ----------------------------------------------------------------
     print("\n" + "=" * 78)
     passed = sum(1 for _, ok, _ in CHECKS if ok)
@@ -301,6 +394,9 @@ def main() -> int:
     print(f"  * two-path |delta norm|={comp['norm_abs_diff']:.2e}, "
           f"max|delta P|={comp['max_param_abs_diff']:.2e} (requirement <= 1e-9);")
     print("  * K=1 staging completes the full step and reports peak rows = 1;")
+    print("  * 2e16 opposing queries with small residuals: norm 0.4, P0 -> -0.25 "
+          "on both paths, invariant to order/sharding/cap;")
+    print("  * raw shard sums beyond float32 range: compare errors, step rolls back;")
     print("  * failed steps roll back; query step/probabilities stay pre-update;")
     print("  * a later valid step commits and training continues.")
     print("=" * 78)

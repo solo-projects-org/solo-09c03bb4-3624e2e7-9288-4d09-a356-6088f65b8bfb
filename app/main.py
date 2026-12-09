@@ -288,7 +288,7 @@ def train_step(req: TrainRequest) -> TrainStepResponse:
 
 @app.post("/train/compare", tags=["training"], response_model=None)
 def train_compare(req: CompareRequest) -> dict | JSONResponse:
-    """Run the whole-batch autograd reference and the sharded bounded-staging
+    """Run the whole-batch reference and the sharded bounded-staging
     path from the SAME initial matrix and return the 1e-9 equivalence check.
 
     Does not mutate server state (unless ``initial_products`` is supplied, which
@@ -344,7 +344,7 @@ def train_compare(req: CompareRequest) -> dict | JSONResponse:
             "num_samples": len(flat_samples),
         },
         "reference_whole_batch": {
-            "path": "torch-autograd-bce-mean-full-batch-float64",
+            "path": "materialised-bce-mean-full-batch-compensated-merge-float64",
             **_path_public(ref, include_vectors=True),
         },
         "sharded_bounded_staging": {
